@@ -62,6 +62,30 @@ public class AntigravityUsageParserTests
         Assert.Equal(AntigravityParseStatus.Failed, AntigravityUsageParser.Parse(failed).Status);
     }
 
+    [Theory]
+    [InlineData("""{"status":"ERROR","error":"network unavailable"}""")]
+    [InlineData("""{"status":"ERROR","num_turns":0,"error":"timeout"}""")]
+    public void Failed_json_without_agent_turns_is_failed_not_unsafe(string output)
+    {
+        Assert.Equal(AntigravityParseStatus.Failed, AntigravityUsageParser.Parse(output).Status);
+    }
+
+    [Fact]
+    public void Failed_json_with_agent_turns_is_still_unsafe()
+    {
+        const string failedTurn = """{"status":"ERROR","num_turns":1,"error":"stopped"}""";
+
+        Assert.Equal(AntigravityParseStatus.Unsafe, AntigravityUsageParser.Parse(failedTurn).Status);
+    }
+
+    [Fact]
+    public void Success_json_without_usage_command_is_unsafe()
+    {
+        const string unexpectedSuccess = """{"status":"SUCCESS","num_turns":0,"response":"ok"}""";
+
+        Assert.Equal(AntigravityParseStatus.Unsafe, AntigravityUsageParser.Parse(unexpectedSuccess).Status);
+    }
+
     [Fact]
     public void Ignores_log_lines_around_the_result()
     {
@@ -176,5 +200,46 @@ public class AntigravityUsageParserTests
     {
         Assert.Contains(Path.Combine("/Users/me", ".local", "bin"), CommandLocator.CommonInstallDirectories("/Users/me"));
         Assert.DoesNotContain(CommandLocator.CommonInstallDirectories(""), dir => dir.StartsWith(".", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Halted_provider_stays_paused_until_manual_refresh_recovers_it()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string turn = """{"conversation_id":"abc","status":"SUCCESS","response":"text","num_turns":1}""";
+        int calls = 0;
+        var halted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var provider = new AntigravityProvider(null, _ =>
+        {
+            int n = Interlocked.Increment(ref calls);
+            return Task.FromResult<(string, string, int)?>(n == 1 ? (turn, "", 0) : (Output, "", 0));
+        });
+        provider.Changed += snapshot =>
+        {
+            if (snapshot.State == AIUsageWidget.Core.ProviderState.Error && snapshot.Detail == "unexpected-output")
+            {
+                halted.TrySetResult();
+            }
+            else if (snapshot.State == AIUsageWidget.Core.ProviderState.Ok)
+            {
+                recovered.TrySetResult();
+            }
+        };
+
+        provider.SetInterval(TimeSpan.FromMilliseconds(20));
+        provider.Start();
+
+        await halted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        provider.SetInterval(TimeSpan.FromMilliseconds(10));
+        await Task.Delay(80, ct);
+        Assert.Equal(1, Volatile.Read(ref calls));
+
+        provider.Refresh();
+        await recovered.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.Equal(AIUsageWidget.Core.ProviderState.Ok, provider.Current.State);
+        Assert.Equal("Gemini Models", provider.Current.Label);
+        Assert.True(Volatile.Read(ref calls) >= 2);
     }
 }

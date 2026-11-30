@@ -51,10 +51,9 @@ public static class AntigravityUsageParser
             return (AntigravityParseStatus.Malformed, []);
         }
 
-        // Guard: a real /usage answer never runs a turn and names the command.
-        bool noTurn = root["num_turns"] is JsonValue turns && turns.TryGetValue(out int count) && count == 0;
-        bool isUsage = root["command"]?["name"] is JsonValue name && name.TryGetValue(out string? n) && n == "usage";
-        if (!noTurn || !isUsage)
+        // Guard: reject any response where an agent turn ran, even if it failed.
+        bool ranTurn = root["num_turns"] is JsonValue turns && turns.TryGetValue(out int count) && count > 0;
+        if (ranTurn)
         {
             return (AntigravityParseStatus.Unsafe, []);
         }
@@ -62,6 +61,14 @@ public static class AntigravityUsageParser
         if (root["status"] is not JsonValue status || !status.TryGetValue(out string? s) || s != "SUCCESS")
         {
             return (AntigravityParseStatus.Failed, []);
+        }
+
+        // Guard: a real /usage answer never runs a turn and names the command.
+        bool noTurn = root["num_turns"] is JsonValue zeroTurns && zeroTurns.TryGetValue(out int zeroCount) && zeroCount == 0;
+        bool isUsage = root["command"]?["name"] is JsonValue name && name.TryGetValue(out string? n) && n == "usage";
+        if (!noTurn || !isUsage)
+        {
+            return (AntigravityParseStatus.Unsafe, []);
         }
 
         if (root["command"]?["data"]?["groups"] is not JsonArray groups)

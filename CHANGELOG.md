@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.17 — 2026-11-30
+
+- Treat failed Antigravity CLI JSON responses where no agent turn ran as ordinary errors instead of halting the session.
+- Allow manual refresh (**↻** or **Refresh now**) to retry and recover Antigravity polling if the safety check paused automatic queries.
+- Windows x64 and macOS Apple Silicon / Intel downloads.
+
 ## 0.0.16 — 2026-11-13
 
 - Show Antigravity Gemini and Argon limits together in separate sections. Argon shows its weekly limit and can be hidden or reordered in Settings.

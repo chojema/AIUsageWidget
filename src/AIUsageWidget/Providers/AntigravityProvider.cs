@@ -22,15 +22,23 @@ public sealed class AntigravityProvider : IUsageProvider
     private readonly SemaphoreSlim _refresh = new(0);
     private readonly IntervalSetting _interval = new(TimeSpan.FromMinutes(5));
     private readonly object _gate = new();
+    private readonly Func<CancellationToken, Task<(string Stdout, string Stderr, int ExitCode)?>>? _queryRunner;
     private IReadOnlyList<AntigravityGroup> _groups = [];
     private DateTimeOffset? _updatedAt;
     private string? _selectedGroup;
-    private bool _halted;
+    private volatile bool _halted;
     private DateTimeOffset? _lastUpdate;
 
-    public AntigravityProvider(string? selectedGroup)
+    public AntigravityProvider(string? selectedGroup) : this(selectedGroup, null)
+    {
+    }
+
+    internal AntigravityProvider(
+        string? selectedGroup,
+        Func<CancellationToken, Task<(string Stdout, string Stderr, int ExitCode)?>>? queryRunner)
     {
         _selectedGroup = selectedGroup;
+        _queryRunner = queryRunner;
     }
 
     public ProviderId Id => ProviderId.Antigravity;
@@ -77,13 +85,19 @@ public sealed class AntigravityProvider : IUsageProvider
     public void SetInterval(TimeSpan? interval)
     {
         _interval.Set(interval);
-        if (_started)
+        if (_started && !_halted)
         {
-            Refresh(); // Re-evaluate the current wait with the new interval.
+            SignalRefresh(); // Re-evaluate the current wait with the new interval.
         }
     }
 
     public void Refresh()
+    {
+        _halted = false;
+        SignalRefresh();
+    }
+
+    private void SignalRefresh()
     {
         if (_refresh.CurrentCount == 0)
         {
@@ -106,22 +120,19 @@ public sealed class AntigravityProvider : IUsageProvider
     private async Task RunAsync()
     {
         CancellationToken token = _stop.Token;
-        while (!token.IsCancellationRequested && !_halted)
+        while (!token.IsCancellationRequested)
         {
-            ProcessStartInfo? start = CommandLocator.Build("agy", "-p", "/usage", "--output-format", "json");
-            if (start is null)
-            {
-                Publish(ProviderSnapshot.Of(Id, ProviderState.NotInstalled));
-                await Wait(MissingCliRetry, token);
-                continue;
-            }
-            DisableAutoUpdate(start);
-
             TimeSpan next = _interval.Delay;
             try
             {
-                (string stdout, string stderr, int exitCode) = await RunAsync(start, RunTimeout, token);
-                next = Handle(stdout, stderr, exitCode);
+                (string stdout, string stderr, int exitCode)? result = await QueryOnceAsync(token);
+                if (result is not { } output)
+                {
+                    Publish(ProviderSnapshot.Of(Id, ProviderState.NotInstalled));
+                    await Wait(MissingCliRetry, token);
+                    continue;
+                }
+                next = Handle(output.stdout, output.stderr, output.exitCode);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -133,12 +144,37 @@ public sealed class AntigravityProvider : IUsageProvider
                 Publish(ProviderSnapshot.Of(Id, ProviderState.Error, ex.GetType().Name));
             }
 
-            if (!_halted)
+            if (_halted)
+            {
+                while (_halted && !token.IsCancellationRequested)
+                {
+                    await Wait(Timeout.InfiniteTimeSpan, token);
+                }
+                continue;
+            }
+
+            if (_queryRunner is null)
             {
                 await UpdateCliIfDueAsync(token);
-                await Wait(next, token);
             }
+            await Wait(next, token);
         }
+    }
+
+    private async Task<(string Stdout, string Stderr, int ExitCode)?> QueryOnceAsync(CancellationToken token)
+    {
+        if (_queryRunner is not null)
+        {
+            return await _queryRunner(token);
+        }
+
+        ProcessStartInfo? start = CommandLocator.Build("agy", "-p", "/usage", "--output-format", "json");
+        if (start is null)
+        {
+            return null;
+        }
+        DisableAutoUpdate(start);
+        return await RunAsync(start, RunTimeout, token);
     }
 
     /// <summary>
